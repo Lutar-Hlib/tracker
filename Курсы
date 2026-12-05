@@ -1,0 +1,37 @@
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # каждые 5 минут (GitHub иногда запускает с опозданием)
+  workflow_dispatch:         # кнопка «Run workflow» для ручного запуска
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kursy
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Проверить цены и сообщения
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          BOT_PASSWORD: ${{ secrets.BOT_PASSWORD }}
+        run: python3 check.py
+
+      - name: Сохранить цели
+        run: |
+          git config user.name "kursy-bot"
+          git config user.email "kursy-bot@users.noreply.github.com"
+          git add -A state.enc 2>/dev/null || true
+          git add -A state.json 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "Обновить цели" && git push
+          elif [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 2592000 ]; then
+            # GitHub отключает расписание, если в репозитории 60 дней нет коммитов
+            git commit --allow-empty -m "Не засыпать" && git push
+          fi
