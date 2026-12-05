@@ -316,7 +316,12 @@ def main():
     q = fetch_prices()
 
     # 1) новые сообщения
+    try:
+        print("Бот: @" + tg("getMe")["result"]["username"])
+    except Exception as e:
+        print("getMe error:", e, file=sys.stderr)
     upd = tg("getUpdates", offset=state["offset"], timeout=0).get("result", [])
+    print("Новых сообщений:", len(upd))
     for u in upd:
         state["offset"] = u["update_id"] + 1
         msg = u.get("message")
