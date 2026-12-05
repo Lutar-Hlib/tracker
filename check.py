@@ -62,6 +62,30 @@ HELP = (
     "Доллар — в гривнах (продажа ПриватБанка), Биткоин и Грам — в долларах."
 )
 
+COMMANDS = (
+    "📋 Команды бота\n\n"
+    "Курсы:\n"
+    "• рынок — все курсы прямо сейчас (валюты и крипта)\n"
+    "• цены — доллар, биткоин и грам\n\n"
+    "Оповещения о цене:\n"
+    "• btc выше 105000 — написать, когда биткоин поднимется до цены\n"
+    "• доллар ниже 44,5 — написать, когда доллар опустится до цены\n"
+    "• грам 1,2 — сам пойму, ждать роста или падения\n"
+    "• 42000 — просто число: пойму, что это биткоин\n"
+    "• цели — что я сейчас отслеживаю\n"
+    "• сброс btc — убрать цели биткоина\n"
+    "• сброс — убрать все цели\n\n"
+    "Другое:\n"
+    "• команды — этот список\n"
+    "• выйти — отключиться от бота\n\n"
+    "Названия: доллар / usd, биткоин / btc, грам / ton. "
+    "Вместо «выше» и «ниже» можно писать > и <."
+)
+OWNER_COMMANDS = (
+    "\n\nТолько для вас (владельца):\n"
+    "• пользователи — кто пользуется ботом"
+)
+
 
 # ---------- сеть ----------
 def http_json(url, data=None, timeout=20):
@@ -283,8 +307,10 @@ def handle(text, user, q):
     t = text.strip().lower().lstrip("/")
     t = re.sub(r"@\w+", "", t).strip()
 
-    if t in ("start", "help", "помощь", "старт", "команды"):
+    if t in ("start", "старт"):
         return HELP + "\n\n" + prices_text(q)
+    if t in ("команды", "команда", "помощь", "help", "commands"):
+        return COMMANDS
     if t in ("рынок", "market", "все курсы", "все", "курсы валют", "биржа"):
         return market_text()
     if t in ("цены", "курс", "курсы", "prices", "price", "цена"):
@@ -305,7 +331,7 @@ def handle(text, user, q):
     reply = set_target(user, q, t)
     if reply:
         return reply
-    return "Не понял 🙂 Напишите «рынок», «цены» или цель, например: btc выше 105000.\nВсе команды: помощь"
+    return "Не понял 🙂 Напишите «рынок», «цены» или цель, например: btc выше 105000.\nВсе команды: команды"
 
 
 def check_alerts(user, q):
@@ -400,6 +426,7 @@ def save_state(state):
         git("add", "-A", "state.json")
         if git("diff", "--cached", "--quiet").returncode != 0:
             git("commit", "-q", "-m", "Обновить цели")
+            git("pull", "-q", "--rebase")  # если в репозиторий успели что-то залить
             r = git("push", "-q")
             if r.returncode != 0:
                 print("git push error:", r.stderr.strip(), file=sys.stderr)
@@ -489,6 +516,8 @@ def process_updates(state, q, poll):
             reply = "Вы отключились. Чтобы вернуться: /start пароль"
         elif cmd in ("пользователи", "кто", "users") and str(chat) == state.get("owner"):
             reply = users_text(state)
+        elif cmd in ("команды", "команда", "помощь", "help", "commands") and str(chat) == state.get("owner"):
+            reply = COMMANDS + OWNER_COMMANDS
         else:
             user["name"] = who(msg)  # имя могло поменяться
             user.setdefault("joined", int(time.time()))
