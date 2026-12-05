@@ -1,8 +1,12 @@
 name: Курсы
 
+# Каждый запуск живёт ~9 минут и всё это время сразу отвечает в Telegram.
+# Расписание каждые 5 минут ставит следующий запуск в очередь, поэтому бот
+# работает почти без перерывов. Пропущенные из очереди запуски GitHub
+# помечает как «cancelled» — это нормально.
 on:
   schedule:
-    - cron: "*/5 * * * *"   # каждые 5 минут (GitHub иногда запускает с опозданием)
+    - cron: "*/5 * * * *"
   workflow_dispatch:         # кнопка «Run workflow» для ручного запуска
 
 permissions:
@@ -15,25 +19,26 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
 
-      - name: Проверить цены и сообщения
-        env:
-          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-          BOT_PASSWORD: ${{ secrets.BOT_PASSWORD }}
-        run: python3 check.py
-
-      - name: Сохранить цели
+      - name: Настроить git
         run: |
           git config user.name "kursy-bot"
           git config user.email "kursy-bot@users.noreply.github.com"
-          git add -A state.enc 2>/dev/null || true
-          git add -A state.json 2>/dev/null || true
-          if ! git diff --cached --quiet; then
-            git commit -m "Обновить цели" && git push
-          elif [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 2592000 ]; then
-            # GitHub отключает расписание, если в репозитории 60 дней нет коммитов
+
+      - name: Бот
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          BOT_PASSWORD: ${{ secrets.BOT_PASSWORD }}
+          RUN_SECONDS: "540"
+        run: python3 check.py
+
+      - name: Не засыпать
+        run: |
+          # GitHub отключает расписание, если в репозитории 60 дней нет коммитов
+          git pull -q || true
+          if [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 2592000 ]; then
             git commit --allow-empty -m "Не засыпать" && git push
           fi

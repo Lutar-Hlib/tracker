@@ -1,9 +1,11 @@
 """
 Телеграм-бот «Курсы»: доллар в гривнах, Биткоин и Грам в долларах.
-Запускается по расписанию (GitHub Actions каждые 5 минут):
-  1) читает новые сообщения боту и меняет цели;
-  2) загружает цены;
-  3) если цена дошла до цели — пишет вам в Telegram.
+
+Запускается на GitHub Actions. Каждый запуск живёт ~9 минут и всё это время
+слушает Telegram (long polling), поэтому отвечает сразу. Пока идёт один запуск,
+следующий по расписанию ждёт в очереди и стартует, как только этот закончится.
+Цены проверяются раз в минуту; если цена дошла до цели — бот пишет в Telegram.
+
 Ботом могут пользоваться несколько человек: вход по паролю (/start пароль),
 у каждого свои цели. Состояние хранится в state.enc в зашифрованном виде
 (ключ — токен бота из Secrets), поэтому в открытом репозитории его не прочитать.
@@ -12,8 +14,10 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -21,6 +25,8 @@ import urllib.request
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 PASSWORD = os.environ.get("BOT_PASSWORD", "").strip()
+RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "540"))  # сколько живёт один запуск
+PRICE_EVERY = 60  # как часто обновлять цены и проверять цели, сек
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(HERE, "state.enc")
 OLD_STATE_FILE = os.path.join(HERE, "state.json")
@@ -32,23 +38,28 @@ ASSETS = {
     "gram": {"title": "Грам", "unit": "$"},
 }
 ALIASES = {
-    "usd": "usd", "доллар": "usd", "долар": "usd", "дол": "usd", "$": "usd", "бакс": "usd",
-    "btc": "btc", "биткоин": "btc", "биток": "btc", "бит": "btc", "bitcoin": "btc", "біткоїн": "btc",
+    "usd": "usd", "доллар": "usd", "долар": "usd", "дол": "usd", "$": "usd", "бакс": "usd", "долларов": "usd",
+    "btc": "btc", "биткоин": "btc", "биток": "btc", "бит": "btc", "bitcoin": "btc", "біткоїн": "btc", "битка": "btc",
     "gram": "gram", "грам": "gram", "грамм": "gram", "ton": "gram", "тон": "gram", "toncoin": "gram",
 }
+UP_WORDS = ("выше", "больше", ">", "above", "вверх", "поднимется")
+DOWN_WORDS = ("ниже", "меньше", "<", "below", "вниз", "упадёт", "упадет")
+
 HELP = (
     "Я слежу за ценами и пишу, когда цена дойдёт до вашей цели.\n\n"
-    "Команды (можно без /):\n"
+    "Как поставить цель:\n"
     "• btc выше 105000\n"
-    "• доллар ниже 44.5\n"
-    "• грам выше 1,2\n"
-    "• цены — текущие цены\n"
+    "• доллар ниже 44,5\n"
+    "• грам 1,2\n"
+    "• или просто число: 42000 — пойму, что это биткоин,\n"
+    "  и сам решу, ждать роста или падения\n\n"
+    "Другие команды:\n"
+    "• рынок — все курсы прямо сейчас\n"
+    "• цены — доллар, биткоин и грам\n"
     "• цели — что я отслеживаю\n"
-    "• сброс btc — убрать цели биткоина\n"
-    "• сброс — убрать все цели\n"
+    "• сброс btc — убрать цели биткоина, сброс — все цели\n"
     "• выйти — отключиться от бота\n\n"
-    "Доллар — в гривнах (продажа ПриватБанка), Биткоин и Грам — в долларах.\n"
-    "Проверяю примерно каждые 5–15 минут, на сообщения отвечаю с той же задержкой."
+    "Доллар — в гривнах (продажа ПриватБанка), Биткоин и Грам — в долларах."
 )
 
 
@@ -62,8 +73,8 @@ def http_json(url, data=None, timeout=20):
         return json.loads(r.read().decode())
 
 
-def tg(method, **params):
-    return http_json(f"https://api.telegram.org/bot{TOKEN}/{method}", params)
+def tg(method, timeout=20, **params):
+    return http_json(f"https://api.telegram.org/bot{TOKEN}/{method}", params, timeout=timeout)
 
 
 def send(chat_id, text):
@@ -74,14 +85,24 @@ def send(chat_id, text):
 
 
 # ---------- цены ----------
+def binance(symbols):
+    syms = urllib.parse.quote(json.dumps(symbols, separators=(",", ":")))
+    return {t["symbol"]: t for t in
+            http_json(f"https://data-api.binance.vision/api/v3/ticker/24hr?symbols={syms}")}
+
+
+def privat():
+    return {x["ccy"]: x for x in http_json("https://api.privatbank.ua/p24api/pubinfo?exchange&coursid=11")}
+
+
 def fetch_prices():
     q = {}
     # Binance (data-api.binance.vision доступен и с серверов в США), запасной — CoinGecko
     try:
-        syms = urllib.parse.quote('["BTCUSDT","GRAMUSDT"]')
-        for t in http_json(f"https://data-api.binance.vision/api/v3/ticker/24hr?symbols={syms}"):
-            key = "btc" if t["symbol"] == "BTCUSDT" else "gram"
-            q[key] = {"price": float(t["lastPrice"]), "change": float(t["priceChangePercent"])}
+        b = binance(["BTCUSDT", "GRAMUSDT"])
+        for sym, key in (("BTCUSDT", "btc"), ("GRAMUSDT", "gram")):
+            if sym in b:
+                q[key] = {"price": float(b[sym]["lastPrice"]), "change": float(b[sym]["priceChangePercent"])}
     except Exception as e:
         print("binance error:", e, file=sys.stderr)
     if "btc" not in q or "gram" not in q:
@@ -94,9 +115,7 @@ def fetch_prices():
         except Exception as e:
             print("coingecko error:", e, file=sys.stderr)
     try:
-        pb = http_json("https://api.privatbank.ua/p24api/pubinfo?exchange&coursid=11")
-        usd = next(x for x in pb if x["ccy"] == "USD")
-        q["usd"] = {"price": float(usd["sale"]), "change": None}
+        q["usd"] = {"price": float(privat()["USD"]["sale"]), "change": None}
     except Exception as e:
         print("privatbank error:", e, file=sys.stderr)
         try:
@@ -110,8 +129,14 @@ def fetch_prices():
 # ---------- форматирование ----------
 def fmt(v):
     d = 0 if v >= 1000 else 2 if v >= 10 else 3 if v >= 1 else 4
-    s = f"{v:,.{d}f}".replace(",", " ").replace(".", ",")
-    return s
+    return f"{v:,.{d}f}".replace(",", " ").replace(".", ",")
+
+
+def pct(ch):
+    if ch is None:
+        return ""
+    arrow = "▲" if ch >= 0 else "▼"
+    return f"{arrow} {'+' if ch >= 0 else ''}{ch:.2f}%".replace(".", ",")
 
 
 def price_str(key, v):
@@ -126,15 +151,53 @@ def prices_text(q):
             lines.append(f"{a['title']}: нет данных")
             continue
         ch = q[k].get("change")
-        tail = "" if ch is None else f"  ({'+' if ch >= 0 else ''}{ch:.2f}% за сутки)".replace(".", ",")
+        tail = "" if ch is None else f"  {pct(ch)} за сутки"
         lines.append(f"{a['title']}: {price_str(k, q[k]['price'])}{tail}")
     return "\n".join(lines)
 
 
-def targets_text(state):
+def kyiv_time():
+    try:
+        from zoneinfo import ZoneInfo
+        from datetime import datetime
+        return datetime.now(ZoneInfo("Europe/Kyiv")).strftime("%H:%M") + " (Киев)"
+    except Exception:
+        return time.strftime("%H:%M UTC", time.gmtime())
+
+
+def market_text():
+    """Все курсы прямо сейчас: валюты ПриватБанка и основная крипта с Binance."""
+    lines = [f"📊 Рынок на {kyiv_time()}", ""]
+    try:
+        pb = privat()
+        for ccy, icon, name in (("USD", "💵", "Доллар"), ("EUR", "💶", "Евро")):
+            if ccy in pb:
+                lines.append(f"{icon} {name}: покупка {fmt(float(pb[ccy]['buy']))} · "
+                             f"продажа {fmt(float(pb[ccy]['sale']))} ₴")
+        lines.append("   (безнал, ПриватБанк)")
+    except Exception as e:
+        print("privatbank error:", e, file=sys.stderr)
+        lines.append("💵 Валюты: ПриватБанк сейчас не отвечает")
+    lines.append("")
+    coins = (("BTCUSDT", "Биткоин"), ("ETHUSDT", "Эфир"), ("BNBUSDT", "BNB"),
+             ("SOLUSDT", "Solana"), ("XRPUSDT", "XRP"), ("GRAMUSDT", "Грам"))
+    try:
+        b = binance([s for s, _ in coins])
+        for sym, name in coins:
+            if sym in b:
+                p = float(b[sym]["lastPrice"])
+                lines.append(f"{name}: ${fmt(p)}  {pct(float(b[sym]['priceChangePercent']))}")
+        lines.append("   (Binance, изменение за сутки)")
+    except Exception as e:
+        print("binance error:", e, file=sys.stderr)
+        lines.append("Крипта: Binance сейчас не отвечает")
+    return "\n".join(lines)
+
+
+def targets_text(user):
     lines = []
     for k, a in ASSETS.items():
-        t = state["targets"].get(k, {})
+        t = user["targets"].get(k, {})
         parts = []
         if t.get("above") is not None:
             parts.append(f"выше {price_str(k, t['above'])}")
@@ -146,7 +209,7 @@ def targets_text(state):
 
 
 # ---------- команды ----------
-CMD_RE = re.compile(r"^(\S+)\s*(выше|ниже|больше|меньше|>|<|above|below)\s*([\d\s.,]+)$")
+NUM_RE = re.compile(r"\d[\d  ]*(?:[.,]\d+)?")
 
 
 def parse_number(s):
@@ -157,50 +220,97 @@ def parse_number(s):
         return None
 
 
-def handle(text, state, q):
-    """Возвращает ответ на сообщение пользователя."""
+def guess_asset(val, q):
+    """Число без названия: выбираем актив, чья цена ближе всего по порядку величины."""
+    best, dist = None, None
+    for k, v in q.items():
+        if k in ASSETS and v["price"] > 0:
+            d = abs(math.log(val / v["price"]))
+            if dist is None or d < dist:
+                best, dist = k, d
+    return best
+
+
+def set_target(user, q, text):
+    """Пробует понять цель из свободного текста. None — если в тексте нет числа."""
+    m = NUM_RE.search(text)
+    if not m:
+        return None
+    val = parse_number(m.group(0))
+    if val is None or val <= 0:
+        return "Не понял число. Пример: btc выше 105000"
+    words = re.findall(r"[\w$<>]+", text.replace(m.group(0), " "))
+    key = next((ALIASES[w] for w in words if w in ALIASES), None)
+    direction = None
+    if any(w in UP_WORDS for w in words) or ">" in text:
+        direction = "above"
+    elif any(w in DOWN_WORDS for w in words) or "<" in text:
+        direction = "below"
+
+    guessed = False
+    if key is None:
+        key = guess_asset(val, q)
+        guessed = True
+        if key is None:
+            return "Сейчас не могу получить цены, попробуйте через минуту."
+    title = ASSETS[key]["title"]
+    now = q.get(key, {}).get("price")
+
+    if direction is None:
+        if now is None:
+            return f"Уточните: «{title.lower()} выше {fmt(val)}» или «{title.lower()} ниже {fmt(val)}»."
+        direction = "above" if val > now else "below"
+
+    note = f" (понял как {title.lower()})" if guessed else ""
+    now_line = f"\nСейчас: {price_str(key, now)}" if now is not None else ""
+
+    # Цель уже достигнута — сразу говорим, а не ставим
+    if now is not None and ((direction == "above" and now >= val) or (direction == "below" and now <= val)):
+        word = "выше" if direction == "above" else "ниже"
+        return (f"✅ Уже да{note}: {title.lower()} сейчас {price_str(key, now)} — это {word} "
+                f"{price_str(key, val)}.\nЦель не ставлю. Если нужно следить за другой ценой — напишите её.")
+
+    t = user["targets"].setdefault(key, {})
+    word = "поднимется выше" if direction == "above" else "опустится ниже"
+    if t.get(direction) == val:
+        return f"👌 Уже слежу{note}: напишу, когда {title.lower()} {word} {price_str(key, val)}.{now_line}"
+    t[direction] = val
+    return f"✅ Слежу{note}! Напишу, когда {title.lower()} {word} {price_str(key, val)}.{now_line}"
+
+
+def handle(text, user, q):
+    """Возвращает ответ на сообщение вошедшего пользователя."""
     t = text.strip().lower().lstrip("/")
     t = re.sub(r"@\w+", "", t).strip()
 
-    if t in ("start", "help", "помощь", "старт"):
+    if t in ("start", "help", "помощь", "старт", "команды"):
         return HELP + "\n\n" + prices_text(q)
-    if t in ("цены", "курс", "курсы", "prices", "price"):
+    if t in ("рынок", "market", "все курсы", "все", "курсы валют", "биржа"):
+        return market_text()
+    if t in ("цены", "курс", "курсы", "prices", "price", "цена"):
         return prices_text(q)
-    if t in ("цели", "targets", "список"):
-        return targets_text(state)
-    if t.startswith(("сброс", "удалить", "reset", "clear")):
+    if t in ("цели", "targets", "список", "мои цели"):
+        return targets_text(user)
+    if t.startswith(("сброс", "удалить", "reset", "clear", "отмена")):
         rest = t.split(maxsplit=1)[1] if " " in t else ""
         if not rest:
-            state["targets"] = {}
+            user["targets"] = {}
             return "Все цели удалены."
         key = ALIASES.get(rest.strip())
         if not key:
             return "Не понял, что сбросить. Пример: сброс btc"
-        state["targets"].pop(key, None)
+        user["targets"].pop(key, None)
         return f"Цели для «{ASSETS[key]['title']}» удалены."
 
-    m = CMD_RE.match(t)
-    if m:
-        key = ALIASES.get(m.group(1))
-        val = parse_number(m.group(3))
-        if not key:
-            return "Не знаю такой актив. Можно: доллар, btc, грам."
-        if val is None or val <= 0:
-            return "Не понял число. Пример: btc выше 105000"
-        direction = "above" if m.group(2) in ("выше", "больше", ">", "above") else "below"
-        state["targets"].setdefault(key, {})[direction] = val
-        now = ""
-        if key in q:
-            now = f"\nСейчас: {price_str(key, q[key]['price'])}"
-        word = "поднимется выше" if direction == "above" else "опустится ниже"
-        return f"✅ Напишу, когда {ASSETS[key]['title'].lower()} {word} {price_str(key, val)}.{now}"
-
-    return "Не понял 🙂\n\n" + HELP
+    reply = set_target(user, q, t)
+    if reply:
+        return reply
+    return "Не понял 🙂 Напишите «рынок», «цены» или цель, например: btc выше 105000.\nВсе команды: помощь"
 
 
-def check_alerts(state, q):
+def check_alerts(user, q):
     msgs = []
-    for k, t in state["targets"].items():
+    for k, t in user["targets"].items():
         if k not in q:
             continue
         p = q[k]["price"]
@@ -211,8 +321,8 @@ def check_alerts(state, q):
         if t.get("below") is not None and p <= t["below"]:
             msgs.append(f"📉 {title} опустился до {price_str(k, p)}\nВаша цель: ниже {price_str(k, t['below'])}")
             t["below"] = None
-    state["targets"] = {k: v for k, v in state["targets"].items()
-                        if v.get("above") is not None or v.get("below") is not None}
+    user["targets"] = {k: v for k, v in user["targets"].items()
+                       if v.get("above") is not None or v.get("below") is not None}
     return msgs
 
 
@@ -248,7 +358,7 @@ def decrypt(text: str) -> bytes:
     return bytes(a ^ b for a, b in zip(ct, _stream(ek, nonce, len(ct))))
 
 
-# ---------- запуск ----------
+# ---------- состояние ----------
 def load_state():
     s = {}
     try:
@@ -278,8 +388,20 @@ def save_state(state):
         f.write(encrypt(data) + "\n")
     if os.path.exists(OLD_STATE_FILE):
         os.remove(OLD_STATE_FILE)
+    # На GitHub сразу сохраняем в репозиторий, чтобы следующий запуск это увидел
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        def git(*a):
+            return subprocess.run(["git", *a], cwd=HERE, capture_output=True, text=True)
+        git("add", "-A", "state.enc")
+        git("add", "-A", "state.json")
+        if git("diff", "--cached", "--quiet").returncode != 0:
+            git("commit", "-q", "-m", "Обновить цели")
+            r = git("push", "-q")
+            if r.returncode != 0:
+                print("git push error:", r.stderr.strip(), file=sys.stderr)
 
 
+# ---------- вход ----------
 def login(text, chat, msg_id, state):
     """Сообщение от незнакомого чата: проверяем пароль."""
     key = str(chat)
@@ -306,22 +428,12 @@ def login(text, chat, msg_id, state):
     return f"❌ Неверный пароль. Осталось попыток: {left}" if left else "⛔ Слишком много попыток."
 
 
-def main():
-    if not TOKEN:
-        sys.exit("Нет TELEGRAM_TOKEN — добавьте его в Secrets репозитория.")
-    if not PASSWORD:
-        print("BOT_PASSWORD не задан — новые пользователи не смогут войти", file=sys.stderr)
-    state = load_state()
-    before = json.dumps(state, sort_keys=True)
-    q = fetch_prices()
-
-    # 1) новые сообщения
-    try:
-        print("Бот: @" + tg("getMe")["result"]["username"])
-    except Exception as e:
-        print("getMe error:", e, file=sys.stderr)
-    upd = tg("getUpdates", offset=state["offset"], timeout=0).get("result", [])
-    print("Новых сообщений:", len(upd))
+# ---------- основной цикл ----------
+def process_updates(state, q, poll):
+    # long polling: Telegram держит запрос до poll секунд и отвечает, как только придёт сообщение
+    upd = http_json(f"https://api.telegram.org/bot{TOKEN}/getUpdates",
+                    {"offset": state["offset"], "timeout": poll, "allowed_updates": '["message"]'},
+                    timeout=poll + 15).get("result", [])
     for u in upd:
         state["offset"] = u["update_id"] + 1
         msg = u.get("message")
@@ -335,18 +447,62 @@ def main():
             state["users"].pop(str(chat), None)
             reply = "Вы отключились. Чтобы вернуться: /start пароль"
         else:
+            try:
+                tg("sendChatAction", chat_id=chat, action="typing")
+            except Exception:
+                pass
             reply = handle(msg["text"], user, q)
+            # если цель уже достигнута — сообщим сразу
+            for m in check_alerts(user, q):
+                send(chat, m)
         if reply:
             send(chat, reply)
+    return len(upd)
 
-    # 2) проверка целей у каждого пользователя
-    for chat, user in state["users"].items():
-        for m in check_alerts(user, q):
-            send(int(chat), m)
 
-    if json.dumps(state, sort_keys=True) != before or os.path.exists(OLD_STATE_FILE):
-        save_state(state)
-    print(time.strftime("%H:%M:%S"), f"users={len(state['users'])}", prices_text(q).replace("\n", " | "))
+def main():
+    if not TOKEN:
+        sys.exit("Нет TELEGRAM_TOKEN — добавьте его в Secrets репозитория.")
+    if not PASSWORD:
+        print("BOT_PASSWORD не задан — новые пользователи не смогут войти", file=sys.stderr)
+    start = time.time()
+    state = load_state()
+    saved = json.dumps(state, sort_keys=True)
+    try:
+        tg("deleteWebhook")  # long polling не работает, если у бота включён webhook
+        print("Бот: @" + tg("getMe")["result"]["username"])
+    except Exception as e:
+        print("getMe error:", e, file=sys.stderr)
+
+    q, last_prices, handled = {}, 0.0, 0
+    while True:
+        now = time.time()
+        if now - last_prices >= PRICE_EVERY or not q:
+            fresh = fetch_prices()
+            if fresh:
+                q.update(fresh)
+            last_prices = now
+            for chat, user in state["users"].items():
+                for m in check_alerts(user, q):
+                    send(int(chat), m)
+
+        left = RUN_SECONDS - (time.time() - start)
+        if left <= 1:
+            break
+        poll = int(min(50, left, PRICE_EVERY - (time.time() - last_prices) + 1))
+        try:
+            handled += process_updates(state, q, max(poll, 1))
+        except Exception as e:
+            print("getUpdates error:", e, file=sys.stderr)
+            time.sleep(3)
+
+        cur = json.dumps(state, sort_keys=True)
+        if cur != saved or os.path.exists(OLD_STATE_FILE):
+            save_state(state)
+            saved = cur
+
+    print(time.strftime("%H:%M:%S"), f"users={len(state['users'])} messages={handled}",
+          prices_text(q).replace("\n", " | "))
 
 
 if __name__ == "__main__":
