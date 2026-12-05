@@ -379,6 +379,10 @@ def load_state():
     s.setdefault("offset", 0)
     s.setdefault("users", {})
     s.setdefault("tries", {})
+    # Владелец — тот, кто вошёл первым. Ему приходят уведомления о входах.
+    if not s.get("owner") and s["users"]:
+        s["owner"] = next(iter(s["users"]))
+    s.setdefault("owner", None)
     return s
 
 
@@ -402,7 +406,35 @@ def save_state(state):
 
 
 # ---------- вход ----------
-def login(text, chat, msg_id, state):
+def who(msg):
+    """Имя человека для уведомлений владельцу: «Имя Фамилия (@ник)»."""
+    f = msg.get("from", {})
+    name = " ".join(x for x in (f.get("first_name"), f.get("last_name")) if x) or "Без имени"
+    nick = f" (@{f['username']})" if f.get("username") else ""
+    return f"{name}{nick}"
+
+
+def tell_owner(state, chat, text):
+    """Уведомление владельцу (если это не он сам)."""
+    owner = state.get("owner")
+    if owner and str(chat) != owner:
+        send(int(owner), text)
+
+
+def users_text(state):
+    lines = [f"👥 Пользователи бота: {len(state['users'])}", ""]
+    for key, u in state["users"].items():
+        mark = " — вы" if key == state.get("owner") else ""
+        joined = time.strftime("%d.%m.%Y", time.localtime(u["joined"])) if u.get("joined") else "давно"
+        n = sum(1 for t in u.get("targets", {}).values() for v in t.values() if v is not None)
+        lines.append(f"• {u.get('name', 'id ' + key)}{mark}\n   с {joined}, целей: {n}")
+    blocked = [k for k, v in state["tries"].items() if v >= MAX_TRIES]
+    if blocked:
+        lines.append(f"\n⛔ Заблокировано за подбор пароля: {len(blocked)}")
+    return "\n".join(lines)
+
+
+def login(text, chat, msg_id, state, name="Без имени"):
     """Сообщение от незнакомого чата: проверяем пароль."""
     key = str(chat)
     tries = state["tries"].get(key, 0)
@@ -420,12 +452,19 @@ def login(text, chat, msg_id, state):
     except Exception:
         pass
     if PASSWORD and hmac.compare_digest(t.encode(), PASSWORD.encode()):
-        state["users"][key] = {"targets": {}}
+        state["users"][key] = {"targets": {}, "name": name, "joined": int(time.time())}
         state["tries"].pop(key, None)
+        if not state.get("owner"):
+            state["owner"] = key
+        tell_owner(state, chat, f"👤 В бота вошёл новый пользователь: {name}\nВсего пользователей: {len(state['users'])}")
         return "🔓 Пароль верный, добро пожаловать!\n\n" + HELP
     state["tries"][key] = tries + 1
     left = MAX_TRIES - tries - 1
-    return f"❌ Неверный пароль. Осталось попыток: {left}" if left else "⛔ Слишком много попыток."
+    if left:
+        tell_owner(state, chat, f"⚠️ {name} ввёл неверный пароль (попытка {tries + 1} из {MAX_TRIES})")
+        return f"❌ Неверный пароль. Осталось попыток: {left}"
+    tell_owner(state, chat, f"⛔ {name} заблокирован: {MAX_TRIES} неверных паролей подряд")
+    return "⛔ Слишком много попыток."
 
 
 # ---------- основной цикл ----------
@@ -441,12 +480,18 @@ def process_updates(state, q, poll):
             continue
         chat = msg["chat"]["id"]
         user = state["users"].get(str(chat))
+        cmd = msg["text"].strip().lower().lstrip("/")
         if user is None:
-            reply = login(msg["text"], chat, msg["message_id"], state)
-        elif msg["text"].strip().lower().lstrip("/") in ("выйти", "stop", "выход"):
+            reply = login(msg["text"], chat, msg["message_id"], state, who(msg))
+        elif cmd in ("выйти", "stop", "выход"):
             state["users"].pop(str(chat), None)
+            tell_owner(state, chat, f"👋 {user.get('name', who(msg))} вышел из бота")
             reply = "Вы отключились. Чтобы вернуться: /start пароль"
+        elif cmd in ("пользователи", "кто", "users") and str(chat) == state.get("owner"):
+            reply = users_text(state)
         else:
+            user["name"] = who(msg)  # имя могло поменяться
+            user.setdefault("joined", int(time.time()))
             try:
                 tg("sendChatAction", chat_id=chat, action="typing")
             except Exception:
